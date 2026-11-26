@@ -43,7 +43,22 @@ analysis_control:
         object:
 analysis_run:
   name: Hent og analysér nye Aula-kilder
-  description: Kræver aktiveret analyse. Kilder siden installationen kontrolleres; eksisterende historik respekteres.
+  description: Kræver aktiveret analyse. Angiv kun type og ID for at genprøve én tidligere fejlet analyse.
+  fields:
+    kind:
+      name: Kildetype
+      selector:
+        select:
+          options:
+            - post
+            - thread
+    source_id:
+      name: Kildens ID
+      selector:
+        number:
+          min: 1
+          max: 9999999999
+          mode: box
 analysis_test:
   name: Test én Aula-kilde uden push
   description: Analyserer ét opslag eller én samtale og viser resultatet i HA uden pushbeskeder.

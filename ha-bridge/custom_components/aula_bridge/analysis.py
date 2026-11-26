@@ -21,6 +21,14 @@ UTC = timezone.utc
 LOCAL = ZoneInfo("Europe/Copenhagen")
 PREFIX = "agent:main:aula-analysis-v1:"
 MAX_TEXT = 45000
+MAX_OPENCLAW_ATTEMPTS = 3
+OPENCLAW_TIMEOUT = 150
+OPENCLAW_RETRY_DELAY = timedelta(minutes=1)
+TRANSIENT_REPLY = re.compile(r"^OpenClaw error: Chat error (?:429|500|502|503|504)(?=[:\s]|$)")
+
+
+class OpenClawUnavailable(Exception):
+    """The OpenClaw request failed before a usable model response arrived."""
 
 
 def now_iso():
@@ -317,7 +325,7 @@ class AulaAnalysis:
                 raise
         return self.status()
 
-    async def test_source(self, kind, source_id):
+    async def test_source(self, kind, source_id, *, retry=False):
         if kind not in ("post", "thread") or type(source_id) is not int:
             raise HomeAssistantError("Use kind post/thread and numeric source_id")
         if self.lock.locked():
@@ -332,7 +340,8 @@ class AulaAnalysis:
                         children = match_children(kind, item, self.routing_config())
                         if not children:
                             raise HomeAssistantError("Source does not match a configured child")
-                        await self.process(kind, item, test=True, children=children)
+                        await self.process(kind, item, test=not retry, children=children,
+                                           retry_failed=retry)
                         return self.status()
                 if not items or not data.get("moreMessagesExist" if kind == "post" else "hasMorePages", len(items) == 20):
                     break
@@ -455,7 +464,25 @@ class AulaAnalysis:
             raise ValueError("empty_thread")
         return source
 
-    async def process(self, kind, item, test=False, children=None):
+    async def ask_openclaw(self, message, session_id):
+        future = asyncio.get_running_loop().create_future()
+        self.waiters[session_id] = future
+        try:
+            async with asyncio.timeout(OPENCLAW_TIMEOUT):
+                await self.hass.services.async_call("openclaw", "send_message", {
+                    "agent_id": "main", "session_id": session_id, "message": message,
+                }, blocking=True)
+                raw = await future
+        except (TimeoutError, ConnectionError) as err:
+            raise OpenClawUnavailable from err
+        finally:
+            self.waiters.pop(session_id, None)
+            future.cancel()
+        if isinstance(raw, str) and TRANSIENT_REPLY.match(raw):
+            raise OpenClawUnavailable
+        return raw
+
+    async def process(self, kind, item, test=False, children=None, *, retry_failed=False):
         children = child_contexts(self.data["config"]) if children is None else children
         if not children:
             raise HomeAssistantError("No configured child context")
@@ -468,19 +495,29 @@ class AulaAnalysis:
             key += "-children-" + fingerprint(sorted(children, key=lambda c:c["id"]))
         if test:
             key += "-test"
-        if key in self.data["records"]:
-            return
+        record = self.data["records"].get(key)
+        if retry_failed:
+            if (record is None or record.get("superseded") or record["state"] != "needs_review"
+                    or not record.get("error")):
+                raise HomeAssistantError("No failed analysis for this source revision")
+            record.update(recovering=True, attempts=0)
+        elif record is not None:
+            if (record["state"] != "retry_pending" or record.get("superseded")
+                    or record["retry_after"] > now_iso()):
+                return
         previous = [r for r in self.data["records"].values()
-                    if r["source_id"] == f"aula-{kind}-{item['id']}" and r.get("test") == test]
+                    if r is not record and r["source_id"] == f"aula-{kind}-{item['id']}" and r.get("test") == test]
         previous.sort(key=lambda r: r["created"])
-        record = {"state": "processing", "source_id": f"aula-{kind}-{item['id']}",
-                  "created": now_iso(), "test": test, "delivered": [], "child_ids": child_ids}
-        record["last_message_date"] = (item.get("latestMessage") or {}).get("sendDateTime")
-        self.data["records"][key] = record
-        if not test:
-            for old in self.data["records"].values():
-                if old is not record and old["source_id"] == record["source_id"] and not old.get("test"):
+        if record is None:
+            record = {"source_id": f"aula-{kind}-{item['id']}", "created": now_iso(),
+                      "test": test, "delivered": [], "child_ids": child_ids,
+                      "last_message_date": (item.get("latestMessage") or {}).get("sendDateTime")}
+            self.data["records"][key] = record
+            if not test:
+                for old in previous:
                     old["superseded"] = True
+        record.update(state="processing", attempts=record.get("attempts", 0) + 1)
+        record.pop("retry_after", None)
         await self.save()
         try:
             source = await self.source(kind, item)
@@ -488,14 +525,7 @@ class AulaAnalysis:
             session_id = PREFIX + uuid.uuid4().hex
             record["session_id"] = session_id
             await self.save()
-            future = asyncio.get_running_loop().create_future()
-            self.waiters[session_id] = future
-            try:
-                await self.hass.services.async_call("openclaw", "send_message", {
-                    "agent_id": "main", "session_id": session_id, "message": prompt(source, self.data["config"], children)}, blocking=True)
-                raw = await asyncio.wait_for(future, timeout=150)
-            finally:
-                self.waiters.pop(session_id, None)
+            raw = await self.ask_openclaw(prompt(source, self.data["config"], children), session_id)
             result = validate_result(raw, source["source_id"])
             if previous and previous[-1].get("result"):
                 old_result = previous[-1]["result"]
@@ -508,6 +538,11 @@ class AulaAnalysis:
             if source["incomplete"]:
                 result["status"] = "needs_review"
                 result["uncertainties"] += source["incomplete"]
+            if record.pop("recovering", False) and result["status"] == "ok":
+                # The resolved push may replace the earlier warning under the same tag.
+                record["delivered"] = []
+                record.pop("delivery_errors", None)
+            record.pop("error", None)
             record.update(state=result["status"], result=result)
             await self.save()
             # Results live in the personal inbox. Global HA notifications can
@@ -517,10 +552,19 @@ class AulaAnalysis:
             elif self.data["enabled"] and not test and result["status"] == "needs_review":
                 await self.deliver(record, "Kræver gennemlæsning", "En ny Aula-kilde kunne kun læses delvist. Åbn Aula for at se hele beskeden og eventuelle bilag.")
         except Exception as err:
+            if isinstance(err, OpenClawUnavailable) and not test and record["attempts"] < MAX_OPENCLAW_ATTEMPTS:
+                retry_after = datetime.now(UTC) + OPENCLAW_RETRY_DELAY
+                record.update(state="retry_pending", retry_after=retry_after.isoformat(), error="OpenClawUnavailable")
+                await self.save()
+                return
+            record.pop("recovering", None)
             record.update(state="needs_review", error=type(err).__name__)
             await self.save()
             if self.data["enabled"] and not test:
-                await self.deliver(record, "Kræver gennemlæsning", "En ny Aula-kilde kunne ikke analyseres sikkert. Åbn Aula og læs den.")
+                message = ("OpenClaw svarede ikke efter flere forsøg. Åbn Aula og læs beskeden."
+                           if isinstance(err, OpenClawUnavailable) else
+                           "En ny Aula-kilde kunne ikke analyseres sikkert. Åbn Aula og læs den.")
+                await self.deliver(record, "Kræver gennemlæsning", message)
 
     async def notice(self, title, message, notification_id):
         await self.hass.services.async_call("persistent_notification", "create", {
@@ -533,7 +577,7 @@ class AulaAnalysis:
         personal = self.data.get("inbox_users", {}).get(user_id, {})
         latest = {}
         for key, record in self.data["records"].items():
-            if record.get("superseded") or record.get("state") == "processing":
+            if record.get("superseded") or record.get("state") in ("processing", "retry_pending"):
                 continue
             source_id = record["source_id"]
             # Prefer real analyses over earlier/later tests of the same source.

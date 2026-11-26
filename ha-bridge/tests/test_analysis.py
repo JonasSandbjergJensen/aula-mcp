@@ -110,6 +110,60 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
     def calls(self, domain):
         return [c for c in self.hass.services.calls if c[0] == domain]
 
+    def make_retry_due(self):
+        record = next(iter(self.manager.data["records"].values()))
+        record["retry_after"] = "2020-01-01T00:00:00+00:00"
+        return record
+
+    async def test_railway_502_is_retried_after_restart_without_early_push(self):
+        self.hass.services.response = 'OpenClaw error: Chat error 502: {"message":"Application failed to respond"}'
+        await self.manager.scan()
+        await self.manager.scan()
+        self.assertEqual(len(self.calls("openclaw")), 1)
+        self.assertFalse(self.calls("notify"))
+        self.assertFalse(self.manager.inbox("parent")["items"])
+        record = self.make_retry_due()
+        self.assertEqual(record["state"], "retry_pending")
+        await self.manager.save()
+        await self.manager.stop()
+        await self.manager.start()
+
+        self.hass.services.response = result()
+        await self.manager.scan()
+        await self.manager.scan()
+        self.assertEqual(len(self.calls("openclaw")), 2)
+        self.assertEqual(len(self.calls("notify")), 2)
+        self.assertNotEqual(self.calls("openclaw")[0][2]["session_id"], self.calls("openclaw")[1][2]["session_id"])
+        self.assertEqual(len(self.manager.data["records"]), 1)
+        self.assertEqual(self.manager.inbox("parent")["items"][0]["state"], "ok")
+
+    async def test_openclaw_outage_reports_once_after_three_attempts(self):
+        self.hass.services.response = "OpenClaw error: Chat error 503: Service Unavailable"
+        await self.manager.scan()
+        self.make_retry_due()
+        await self.manager.scan()
+        self.make_retry_due()
+        self.assertFalse(self.calls("notify"))
+        await self.manager.scan()
+        await self.manager.scan()
+        self.assertEqual(len(self.calls("openclaw")), 3)
+        self.assertEqual(len(self.calls("notify")), 2)
+        self.assertIn("OpenClaw svarede ikke", self.calls("notify")[0][2]["message"])
+        self.assertEqual(next(iter(self.manager.data["records"].values()))["state"], "needs_review")
+
+    async def test_explicit_retry_updates_legacy_failure_and_uses_same_push_tag(self):
+        self.hass.services.response = "Invalid JSON"
+        await self.manager.scan()
+        self.hass.services.response = result()
+        await self.manager.test_source("post", 1, retry=True)
+        self.assertEqual(len(self.manager.data["records"]), 1)
+        self.assertEqual(self.manager.inbox("parent")["items"][0]["state"], "ok")
+        notifications = self.calls("notify")
+        self.assertEqual(len(notifications), 4)
+        self.assertEqual(notifications[0][2]["data"]["tag"], notifications[2][2]["data"]["tag"])
+        with self.assertRaises(analysis.HomeAssistantError):
+            await self.manager.test_source("post", 1, retry=True)
+
     async def test_valid_result_and_duplicate_do_not_repeat_model_or_push(self):
         await self.manager.scan()
         await self.manager.scan()
@@ -233,3 +287,4 @@ class ResultTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

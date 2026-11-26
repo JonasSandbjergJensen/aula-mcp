@@ -150,6 +150,8 @@ async def async_setup(hass, config):
         manager = analysis()
         if not manager.data["enabled"]:
             raise HomeAssistantError("Aula analysis is disabled")
+        if "kind" in call.data or "source_id" in call.data:
+            return await manager.test_source(call.data.get("kind"), call.data.get("source_id"), retry=True)
         return await manager.scan()
 
     async def handle_analysis_test(call):
