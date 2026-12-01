@@ -243,12 +243,24 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls("notify"))
         self.assertTrue(self.calls("persistent_notification"))
 
-    async def test_private_thread_has_generic_push(self):
+    async def test_sensitive_thread_has_generic_push(self):
         self.hass.services.response = result(source_id="aula-thread-2", title="Privat detalje", notification="Privat indhold")
-        await self.manager.process("thread", {"id": 2, "extraRecipientsCount": 2, "subject": "Kontaktbog", "latestMessage": {"id": "m1"}})
+        await self.manager.process("thread", {"id": 2, "sensitive": True, "extraRecipientsCount": 2, "subject": "Kontaktbog", "latestMessage": {"id": "m1"}})
+        self.assertEqual(len(self.calls("notify")), len(TEST_PHONES))
         for _, _, data in self.calls("notify"):
             self.assertNotIn("Privat indhold", data["message"])
             self.assertIn("personlig besked", data["message"])
+
+    async def test_ordinary_private_thread_push_has_short_analysis(self):
+        self.hass.services.response = result(source_id="aula-thread-2", title="Husk støvler",
+                                             notification="Tag støvler med på fredag.")
+        await self.manager.process("thread", {"id": 2, "sensitive": False,
+                                   "extraRecipientsCount": 0, "subject": "Kontaktbog",
+                                   "latestMessage": {"id": "m1"}})
+        self.assertEqual(len(self.calls("notify")), len(TEST_PHONES))
+        for _, _, data in self.calls("notify"):
+            self.assertEqual(data["message"], "Tag støvler med på fredag.")
+            self.assertEqual(data["data"]["url"], "/dashboard-aula")
 
     async def test_restart_marks_interrupted_job_and_preserves_disable(self):
         self.manager.data["records"]["interrupted"] = {"source_id": "aula-post-99", "state": "processing", "test": False}

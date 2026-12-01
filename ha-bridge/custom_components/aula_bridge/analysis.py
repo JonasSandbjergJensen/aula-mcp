@@ -541,7 +541,7 @@ class AulaAnalysis:
                 comparable = ("notification", "actions", "relevance")
                 if all(result.get(k) == old_result.get(k) for k in comparable):
                     record["duplicate_result"] = True
-            if kind == "thread" and (item.get("sensitive") or (item.get("extraRecipientsCount") or 0) <= 2):
+            if kind == "thread" and item.get("sensitive"):
                 result["title"] = "Personlig besked"
                 result["notification"] = "Der er en ny personlig besked vedrørende jeres barn. Læs den i Aula."
             if source["incomplete"]:
