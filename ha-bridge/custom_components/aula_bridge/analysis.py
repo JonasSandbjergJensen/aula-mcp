@@ -342,6 +342,8 @@ class AulaAnalysis:
                             raise HomeAssistantError("Source does not match a configured child")
                         await self.process(kind, item, test=not retry, children=children,
                                            retry_failed=retry)
+                        if retry:
+                            await self.deliver_reviews()
                         return self.status()
                 if not items or not data.get("moreMessagesExist" if kind == "post" else "hasMorePages", len(items) == 20):
                     break
@@ -399,6 +401,7 @@ class AulaAnalysis:
                 self.data["last_scan"] = now_iso()
                 self.data.pop("error", None)
                 await self.save()
+                await self.deliver_reviews()
                 await self.digest()
                 return self.status()
             except Exception as err:
@@ -500,6 +503,7 @@ class AulaAnalysis:
             if (record is None or record.get("superseded") or record["state"] != "needs_review"
                     or not record.get("error")):
                 raise HomeAssistantError("No failed analysis for this source revision")
+            record.setdefault("review_delivered", list(record["delivered"]))
             record.update(recovering=True, attempts=0)
         elif record is not None:
             if (record["state"] != "retry_pending" or record.get("superseded")
@@ -512,6 +516,11 @@ class AulaAnalysis:
             record = {"source_id": f"aula-{kind}-{item['id']}", "created": now_iso(),
                       "test": test, "delivered": [], "child_ids": child_ids,
                       "last_message_date": (item.get("latestMessage") or {}).get("sendDateTime")}
+            record["review_delivered"] = list(dict.fromkeys(
+                phone for old in previous
+                for phone in old.get("review_delivered",
+                                     old["delivered"] if old["state"] == "needs_review" else [])
+            ))
             self.data["records"][key] = record
             if not test:
                 for old in previous:
@@ -550,7 +559,8 @@ class AulaAnalysis:
             if self.data["enabled"] and not test and not record.get("duplicate_result") and result["status"] == "ok" and result["relevance"] == "action":
                 await self.deliver(record, result["title"], result["notification"])
             elif self.data["enabled"] and not test and result["status"] == "needs_review":
-                await self.deliver(record, "Kræver gennemlæsning", "En ny Aula-kilde kunne kun læses delvist. Åbn Aula for at se hele beskeden og eventuelle bilag.")
+                record["review_message"] = "En ny Aula-kilde kunne kun læses delvist. Åbn Aula for at se hele beskeden og eventuelle bilag."
+                await self.save()
         except Exception as err:
             if isinstance(err, OpenClawUnavailable) and not test and record["attempts"] < MAX_OPENCLAW_ATTEMPTS:
                 retry_after = datetime.now(UTC) + OPENCLAW_RETRY_DELAY
@@ -564,7 +574,38 @@ class AulaAnalysis:
                 message = ("OpenClaw svarede ikke efter flere forsøg. Åbn Aula og læs beskeden."
                            if isinstance(err, OpenClawUnavailable) else
                            "En ny Aula-kilde kunne ikke analyseres sikkert. Åbn Aula og læs den.")
-                await self.deliver(record, "Kræver gennemlæsning", message)
+                record["review_message"] = message
+                await self.save()
+
+    async def deliver_reviews(self):
+        if not self.data["enabled"]:
+            return
+        pending = [record for record in self.data["records"].values()
+                   if record["state"] == "needs_review" and record.get("review_message")
+                   and not record.get("superseded") and not record.get("test")]
+        for phone in self.data["config"]["phone_services"]:
+            records = [record for record in pending
+                       if phone not in record.get("review_delivered", [])]
+            if not records:
+                continue
+            for record in records:
+                record.setdefault("review_delivered", []).append(phone)
+            await self.save()
+            if len(records) == 1:
+                message = records[0]["review_message"]
+                tag = records[0]["source_id"]
+            else:
+                message = f"{len(records)} Aula-kilder kræver gennemlæsning. Åbn Aula-overblikket."
+                tag = "aula-review-summary"
+            try:
+                await self.hass.services.async_call("notify", phone, {
+                    "title": "🏫 Aula · Kræver gennemlæsning", "message": message,
+                    "data": {"url": "/dashboard-aula", "tag": tag},
+                }, blocking=True)
+            except Exception:
+                for record in records:
+                    record.setdefault("delivery_errors", []).append(phone)
+                await self.save()
 
     async def notice(self, title, message, notification_id):
         await self.hass.services.async_call("persistent_notification", "create", {

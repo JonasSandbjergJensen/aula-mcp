@@ -151,6 +151,20 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("OpenClaw svarede ikke", self.calls("notify")[0][2]["message"])
         self.assertEqual(next(iter(self.manager.data["records"].values()))["state"], "needs_review")
 
+    async def test_review_push_groups_sources_and_skips_later_revisions(self):
+        first = self.api.posts[0]
+        self.api.posts.append(dict(first, id=2))
+        self.hass.services.response = "Invalid JSON"
+        await self.manager.scan()
+        self.assertEqual(len(self.calls("notify")), 2)
+        self.assertIn("2 Aula-kilder", self.calls("notify")[0][2]["message"])
+        self.assertEqual(len(self.manager.inbox("parent")["items"]), 2)
+
+        first["title"] += " (opdateret)"
+        await self.manager.scan()
+        self.assertEqual(len(self.calls("openclaw")), 3)
+        self.assertEqual(len(self.calls("notify")), 2)
+
     async def test_explicit_retry_updates_legacy_failure_and_uses_same_push_tag(self):
         self.hass.services.response = "Invalid JSON"
         await self.manager.scan()
