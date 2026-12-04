@@ -21,6 +21,7 @@ class PreparationTests(unittest.TestCase):
     def test_time_and_source_marker(self):
         plan, = self.plans()
         self.assertEqual(plan['start'], '2026-12-09T16:00:00+01:00')
+        self.assertEqual(plan['end'], '2026-12-09T17:00:00+01:00')
         self.assertEqual(plan['marker'],'[Aula:thread:123]')
 
     def test_wrong_date_and_unknown_child_fail_closed(self):

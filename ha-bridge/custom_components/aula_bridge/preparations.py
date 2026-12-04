@@ -65,7 +65,7 @@ def plan_reminders(source, result, children, targets, today):
             raise ValueError('ambiguous_preparation')
         kind, number = re.fullmatch(r'aula-(thread|post)-(\d+)', source['source_id']).groups()
         marker = f'[Aula:{kind}:{number}]'
-        plans[child] = dict(child=child, start=start.isoformat(), end=(start+timedelta(minutes=15)).isoformat(),
+        plans[child] = dict(child=child, start=start.isoformat(), end=(start + timedelta(hours=1)).isoformat(),
                             title=title, description=task+'\n\n'+marker, marker=marker)
     return list(plans.values())
 
@@ -107,7 +107,11 @@ async def sync_reminder(hass, target, plan, *, preview=False):
     current = found[0]
     if current.get('attendees') or current.get('conferenceData') or current.get('hangoutLink') or current.get('recurrence'):
         raise ValueError('calendar_event_needs_review')
-    same_time = current.get('start',{}).get('dateTime') == plan['start']
+    def same_boundary(key):
+        value = current.get(key, {}).get('dateTime')
+        return bool(value) and datetime.fromisoformat(value) == datetime.fromisoformat(plan[key])
+
+    same_time = same_boundary('start') and same_boundary('end')
     if current['id'] != event_id:
         if same_time and current.get('reminders') == body['reminders']:
             return 'existing'  # Already entered manually with this precise source marker.
