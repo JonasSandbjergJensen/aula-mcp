@@ -24,6 +24,7 @@ MAX_TEXT = 45000
 MAX_OPENCLAW_ATTEMPTS = 3
 OPENCLAW_TIMEOUT = 150
 OPENCLAW_RETRY_DELAY = timedelta(minutes=1)
+SCAN_INTERVAL = timedelta(minutes=10)
 TRANSIENT_REPLY = re.compile(r"^OpenClaw error: Chat error (?:429|500|502|503|504)(?=[:\s]|$)")
 
 
@@ -215,6 +216,7 @@ class AulaAnalysis:
         self.waiters = {}
         self.unsub = []
         self.task = None
+        self.next_scan = datetime.now(UTC) + SCAN_INTERVAL
 
     async def start(self):
         saved = await self.store.async_load()
@@ -226,7 +228,7 @@ class AulaAnalysis:
                 record.update(state="needs_review", error="interrupted")
         await self.save()
         self.unsub.append(self.hass.bus.async_listen("openclaw_message_received", self.on_reply))
-        self.unsub.append(async_track_time_interval(self.hass, self.tick, timedelta(minutes=10)))
+        self.unsub.append(async_track_time_interval(self.hass, self.tick, OPENCLAW_RETRY_DELAY))
 
     async def stop(self):
         for cancel in self.unsub:
@@ -349,8 +351,18 @@ class AulaAnalysis:
                     break
             raise HomeAssistantError("Aula source was not found")
 
-    async def tick(self, _now):
-        if self.data["enabled"] and (not self.task or self.task.done()):
+    async def tick(self, now):
+        if not self.data["enabled"] or self.lock.locked() or (self.task and not self.task.done()):
+            return
+        scheduled_scan = now >= self.next_scan
+        retry_due = any(
+            record["state"] == "retry_pending" and not record.get("superseded")
+            and datetime.fromisoformat(record["retry_after"]) <= now
+            for record in self.data["records"].values()
+        )
+        if scheduled_scan:
+            self.next_scan = now + SCAN_INTERVAL
+        if scheduled_scan or retry_due:
             self.task = self.hass.async_create_task(self.scan())
 
     async def call(self, name, arguments):

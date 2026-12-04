@@ -137,6 +137,21 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.manager.data["records"]), 1)
         self.assertEqual(self.manager.inbox("parent")["items"][0]["state"], "ok")
 
+    async def test_due_retry_runs_before_regular_scan(self):
+        self.hass.services.response = "OpenClaw error: Chat error 502: cold start"
+        await self.manager.scan()
+        now = analysis.datetime.now(analysis.UTC)
+        self.manager.next_scan = now + analysis.SCAN_INTERVAL
+        await self.manager.tick(now)
+        self.assertIsNone(self.manager.task)
+
+        self.make_retry_due()
+        self.hass.services.response = result()
+        await self.manager.tick(now)
+        await self.manager.task
+        self.assertEqual(len(self.calls("openclaw")), 2)
+        self.assertEqual(self.manager.inbox("parent")["items"][0]["state"], "ok")
+
     async def test_openclaw_outage_reports_once_after_three_attempts(self):
         self.hass.services.response = "OpenClaw error: Chat error 503: Service Unavailable"
         await self.manager.scan()
