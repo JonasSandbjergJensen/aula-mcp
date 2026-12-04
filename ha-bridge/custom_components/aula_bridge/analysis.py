@@ -58,7 +58,9 @@ def fingerprint(value):
 def validate_result(raw, source_id):
     if not isinstance(raw, str) or len(raw) > 20000:
         raise ValueError("invalid_response")
-    result = json.loads(raw)
+    raw = raw.strip()
+    fence = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", raw, re.S | re.I)
+    result = json.loads(fence[1] if fence else raw)
     if not isinstance(result, dict):
         raise ValueError("invalid_response")
     if result.get("status") not in ("ok", "needs_review"):
@@ -145,11 +147,19 @@ def match_children(kind, item, config):
              str(item.get("institutionCode")) in c["institution_codes"])]
 
 
-def prompt(source, context, children=None):
+def prompt(source, context, children=None, *, calendars=False):
     children = child_contexts(context) if children is None else children
     public = [{k:c.get(k) for k in ("id", "child_name", "stage", "institution_names",
                                    "meal_plan", "class_label", "year_label", "school_year")}
               for c in children]
+    preparation_rule = (
+        " Medtag også preparations som liste. Kun ved en klar, bekræftet aktivitet med en eksplicit "
+        "dato og en konkret forberedelse hjemme (fx tøj eller udstyr): child_id fra konteksten, "
+        "activity_date i YYYY-MM-DD, date_quote ordret kort datoudtryk, task_quote ordret kort citat "
+        "om opgaven, summary som kort dansk kalenderoverskrift om forberedelsen. "
+        "Saml ét barns forberedelser til samme dag. Forfaldsfrister, aflyste aktiviteter og ubekræftede "
+        "forslag giver ingen klargøringspåmindelse. Ingen følsomme oplysninger. Ellers preparations: []. "
+    ) if calendars else ""
     return (
         "Analyser én Aula-kilde på dansk for forældrene til de børn, der er angivet i "
         "familiekonteksten. Hold børnenes regler og institutioner adskilt. Vurder den "
@@ -198,7 +208,7 @@ def prompt(source, context, children=None):
         '"uncertainties":["kun reelle uklarheder"],"source_ids":["kildens source_id"]}. '
         "Relevance action kræver en konkret aktuel opgave. Information er nyttig "
         "orientering uden opgave. None giver ingen push. Ingen eksterne URL'er i svar. "
-        "Vurderingsdato: " + datetime.now(LOCAL).date().isoformat() + ".\nFAMILIEKONTEKST:\n" +
+        + preparation_rule + "Vurderingsdato: " + datetime.now(LOCAL).date().isoformat() + ".\nFAMILIEKONTEKST:\n" +
         json.dumps({"children": public}, ensure_ascii=False) + "\nKILDEDATA:\n" +
         json.dumps(source, ensure_ascii=False)
     )
@@ -216,9 +226,17 @@ class AulaAnalysis:
         self.waiters = {}
         self.unsub = []
         self.task = None
+        self.calendar_targets = {}
         self.next_scan = datetime.now(UTC) + SCAN_INTERVAL
 
     async def start(self):
+        if hasattr(self.hass, "config"):
+            from .preparations import load_targets
+            try:
+                self.calendar_targets = await self.hass.async_add_executor_job(
+                    load_targets, self.hass.config.path("aula_preparation_calendars.json"))
+            except (OSError, ValueError, TypeError):
+                await self.notice("Aula · Kalenderopsætning", "Kalenderkoblingen skal kontrolleres.", "aula_calendar_config")
         saved = await self.store.async_load()
         if saved:
             self.data.update(saved)
@@ -413,6 +431,7 @@ class AulaAnalysis:
                 self.data["last_scan"] = now_iso()
                 self.data.pop("error", None)
                 await self.save()
+                await self.sync_preparations()
                 await self.deliver_reviews()
                 await self.digest()
                 return self.status()
@@ -517,6 +536,8 @@ class AulaAnalysis:
                 raise HomeAssistantError("No failed analysis for this source revision")
             record.setdefault("review_delivered", list(record["delivered"]))
             record.update(recovering=True, attempts=0)
+        elif test and record and self.calendar_targets and "calendar_preview" not in record:
+            pass  # The old test predates the read-only calendar preview.
         elif record is not None:
             if (record["state"] != "retry_pending" or record.get("superseded")
                     or record["retry_after"] > now_iso()):
@@ -546,7 +567,8 @@ class AulaAnalysis:
             session_id = PREFIX + uuid.uuid4().hex
             record["session_id"] = session_id
             await self.save()
-            raw = await self.ask_openclaw(prompt(source, self.data["config"], children), session_id)
+            can_plan = bool(self.calendar_targets) and not item.get("sensitive") and not source["incomplete"]
+            raw = await self.ask_openclaw(prompt(source, self.data["config"], children, calendars=can_plan), session_id)
             result = validate_result(raw, source["source_id"])
             if previous and previous[-1].get("result"):
                 old_result = previous[-1]["result"]
@@ -565,6 +587,21 @@ class AulaAnalysis:
                 record.pop("delivery_errors", None)
             record.pop("error", None)
             record.update(state=result["status"], result=result)
+            if can_plan and self.data["enabled"]:
+                from .preparations import plan_reminders, sync_reminder
+                try:
+                    plans = plan_reminders(source, result, child_ids, self.calendar_targets, datetime.now(LOCAL).date())
+                    if test:
+                        record["calendar_preview"] = [
+                            await sync_reminder(self.hass, self.calendar_targets[job["child"]], job, preview=True)
+                            for job in plans]
+                    else:
+                        record["preparation_jobs"] = plans
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    record["calendar_error"] = "unverified_preparation"
+                    if not test:
+                        await self.notice("Aula · Kalender kræver gennemlæsning",
+                                          "Kontrollér dato og forberedelse i Aula.", "aula_calendar_" + record["source_id"])
             await self.save()
             # Results live in the personal inbox. Global HA notifications can
             # be dismissed by any user and cannot represent personal reading.
@@ -577,9 +614,12 @@ class AulaAnalysis:
                 record["review_message"] = "En ny Aula-kilde kunne kun læses delvist. Åbn Aula for at se hele beskeden og eventuelle bilag."
                 await self.save()
         except Exception as err:
-            if isinstance(err, OpenClawUnavailable) and not test and record["attempts"] < MAX_OPENCLAW_ATTEMPTS:
+            retryable = isinstance(err, OpenClawUnavailable) or (
+                isinstance(err, json.JSONDecodeError) and record["attempts"] == 1
+            )
+            if retryable and not test and record["attempts"] < MAX_OPENCLAW_ATTEMPTS:
                 retry_after = datetime.now(UTC) + OPENCLAW_RETRY_DELAY
-                record.update(state="retry_pending", retry_after=retry_after.isoformat(), error="OpenClawUnavailable")
+                record.update(state="retry_pending", retry_after=retry_after.isoformat(), error=type(err).__name__)
                 await self.save()
                 return
             record.pop("recovering", None)
@@ -590,6 +630,42 @@ class AulaAnalysis:
                            if isinstance(err, OpenClawUnavailable) else
                            "En ny Aula-kilde kunne ikke analyseres sikkert. Åbn Aula og læs den.")
                 record["review_message"] = message
+                await self.save()
+
+    async def sync_preparations(self):
+        for record in self.data["records"].values():
+            jobs = record.get("preparation_jobs")
+            if not jobs or record.get("test") or record.get("superseded") or not self.data["enabled"]:
+                continue
+            if record.get("calendar_retry_after", "") > now_iso():
+                continue
+            from .preparations import sync_reminder
+            while jobs:
+                job = jobs[0]
+                try:
+                    target = self.calendar_targets[job["child"]]
+                    if datetime.fromisoformat(job["start"]) <= datetime.now(LOCAL):
+                        raise ValueError("reminder_time_passed")
+                    await sync_reminder(self.hass, target, job)
+                except Exception as err:
+                    record["calendar_error"] = type(err).__name__
+                    count = record.get("calendar_attempts", 0) + 1
+                    record["calendar_attempts"] = count
+                    delay = timedelta(minutes=min(360, 5 * 2 ** min(count - 1, 7)))
+                    record["calendar_retry_after"] = (datetime.now(UTC) + delay).isoformat()
+                    if count == 1:
+                        await self.notice("Aula · Kalender kræver kontrol",
+                                          "En forberedelse kunne ikke gemmes i barnets kalender.",
+                                          "aula_calendar_" + record["source_id"])
+                    if isinstance(err, (ValueError, KeyError)):
+                        record["calendar_review"] = jobs[:]
+                        jobs.clear()
+                    await self.save()
+                    break
+                jobs.pop(0)
+                record.pop("calendar_error", None)
+                record.pop("calendar_attempts", None)
+                record.pop("calendar_retry_after", None)
                 await self.save()
 
     async def deliver_reviews(self):
@@ -712,11 +788,12 @@ class AulaAnalysis:
 
     def status(self):
         return {"enabled": self.data["enabled"], "since": self.data["since"],
+                "calendar_children": sorted(self.calendar_targets),
                 "last_scan": self.data["last_scan"], "error": self.data.get("error"),
                 "children": [{k:c[k] for k in ("id", "child_name", "stage", "institution_names", "meal_plan")}
                              for c in child_contexts(self.data["config"])],
                 "records": [{"source_id": r["source_id"], "state": r["state"],
                              "test": r["test"], "child_ids": r.get("child_ids", ["primary"]),
-                             "error": r.get("error"), "result": r.get("result")}
+                             "calendar_preview": r.get("calendar_preview"), "calendar_error": r.get("calendar_error"), "error": r.get("error"), "result": r.get("result")}
                             for r in self.data["records"].values()]}
 

@@ -169,7 +169,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_review_push_groups_sources_and_skips_later_revisions(self):
         first = self.api.posts[0]
         self.api.posts.append(dict(first, id=2))
-        self.hass.services.response = "Invalid JSON"
+        self.hass.services.response = "{}"
         await self.manager.scan()
         self.assertEqual(len(self.calls("notify")), 2)
         self.assertIn("2 Aula-kilder", self.calls("notify")[0][2]["message"])
@@ -181,7 +181,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls("notify")), 2)
 
     async def test_explicit_retry_updates_legacy_failure_and_uses_same_push_tag(self):
-        self.hass.services.response = "Invalid JSON"
+        self.hass.services.response = "{}"
         await self.manager.scan()
         self.hass.services.response = result()
         await self.manager.test_source("post", 1, retry=True)
@@ -219,6 +219,9 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_json_only_sends_generic_review_notice(self):
         self.hass.services.response = "Det skal I huske!"
+        await self.manager.scan()
+        self.assertFalse(self.calls("notify"))
+        self.make_retry_due()
         await self.manager.scan()
         self.assertEqual(next(iter(self.manager.data["records"].values()))["state"], "needs_review")
         self.assertEqual(len(self.calls("notify")), 2)
