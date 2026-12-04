@@ -24,7 +24,7 @@ MAX_TEXT = 45000
 MAX_OPENCLAW_ATTEMPTS = 3
 OPENCLAW_TIMEOUT = 150
 OPENCLAW_RETRY_DELAY = timedelta(minutes=1)
-SCAN_INTERVAL = timedelta(minutes=10)
+SCAN_INTERVAL = timedelta(minutes=2)
 TRANSIENT_REPLY = re.compile(r"^OpenClaw error: Chat error (?:429|500|502|503|504)(?=[:\s]|$)")
 
 
