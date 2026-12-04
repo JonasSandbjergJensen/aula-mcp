@@ -268,7 +268,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ordinary_private_thread_push_has_short_analysis(self):
         self.hass.services.response = result(source_id="aula-thread-2", title="Husk støvler",
-                                             notification="Tag støvler med på fredag.")
+                                             notification="Tag støvler med på fredag.", relevance="information")
         await self.manager.process("thread", {"id": 2, "sensitive": False,
                                    "extraRecipientsCount": 0, "subject": "Kontaktbog",
                                    "latestMessage": {"id": "m1"}})

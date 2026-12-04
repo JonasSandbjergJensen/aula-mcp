@@ -568,7 +568,10 @@ class AulaAnalysis:
             await self.save()
             # Results live in the personal inbox. Global HA notifications can
             # be dismissed by any user and cannot represent personal reading.
-            if self.data["enabled"] and not test and not record.get("duplicate_result") and result["status"] == "ok" and result["relevance"] == "action":
+            immediate = result["relevance"] == "action" or (
+                kind == "thread" and result["relevance"] == "information"
+            )
+            if self.data["enabled"] and not test and not record.get("duplicate_result") and result["status"] == "ok" and immediate:
                 await self.deliver(record, result["title"], result["notification"])
             elif self.data["enabled"] and not test and result["status"] == "needs_review":
                 record["review_message"] = "En ny Aula-kilde kunne kun læses delvist. Åbn Aula for at se hele beskeden og eventuelle bilag."
