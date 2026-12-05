@@ -10,7 +10,7 @@ const manifest = { children: [{ id: 42, name: 'Test Child', institution: { code:
   } };
 
 function mockMcp() {
-  const calls = []; let failCalendar = false; let session = 0;
+  const calls = []; let failCalendar = false, rateLimited = false; let session = 0;
   const sessions = new Map();
   const fetcher = async (_url, options) => {
     if (options.method === 'DELETE') return new Response(null, { status: 204 });
@@ -31,12 +31,13 @@ function mockMcp() {
     if (name === 'aula.discover') { assert.equal(sessions.get(id), false); sessions.set(id, true); data = manifest; }
     else {
       assert.equal(sessions.get(id), true, 'discover once before reads');
+      if (name === 'aula.messages.list_threads' && rateLimited) return Response.json({ result: { isError: true, content: [{ type: 'text', text: 'API returned status 429' }] } });
       if (name === 'aula.calendar.events' && failCalendar) return Response.json({ result: { isError: true } });
       data = name === 'aula.posts.list' ? [{ id: 7, attachments: [{ name: 'test.pdf', url: 'https://example.com/known.pdf' }] }] : [{ id: 1 }];
     }
     return Response.json({ result: { content: [{ type: 'text', text: JSON.stringify(data) }] } });
   };
-  return { calls, fetcher, fail: () => { failCalendar = true; } };
+  return { calls, fetcher, limit: () => { rateLimited = true; }, fail: () => { failCalendar = true; } };
 }
 async function gateway(t, options = {}) {
   const mock = mockMcp(); const server = createGateway({ secret, fetcher: mock.fetcher, ...options });
@@ -113,4 +114,19 @@ test('malformed requests do not become upstream requests', async t => {
 test('Aula timestamps honor Danish daylight-saving transitions', () => {
   assert.equal(aulaTimestamp(new Date('2026-10-24T12:00:00Z')), '2026-10-24 14:00:00.0000+0200');
   assert.equal(aulaTimestamp(new Date('2026-10-25T12:00:00Z')), '2026-10-25 13:00:00.0000+0100');
+});
+
+test('reuses one discovered session across feed reads and backs off after a provider limit', async t => {
+  const { request, mock } = await gateway(t);
+  for (const name of ['aula.posts.list', 'aula.messages.list_threads']) {
+    assert.equal((await request('call', { name })).status, 200);
+  }
+  assert.equal(mock.calls.filter(call => call.name === 'aula.discover').length, 1);
+  mock.limit();
+  const limited = await request('call', { name: 'aula.messages.list_threads' });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('Retry-After')) > 0);
+  const count = mock.calls.length;
+  assert.equal((await request('call', { name: 'aula.posts.list' })).status, 429);
+  assert.equal(mock.calls.length, count);
 });

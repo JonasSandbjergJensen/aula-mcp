@@ -21,8 +21,11 @@ export function authorized(header, secret) {
     createHash('sha256').update(`Bearer ${secret}`).digest());
 }
 export function unpack(result) {
-  if (result.isError) throw new Error('upstream_tool_error');
   const text = (result.content || []).filter(x => x.type === 'text').map(x => x.text).join('\n');
+  if (result.isError) {
+    if (/\bstatus 429\b/i.test(text)) throw new Error('aula_rate_limited');
+    throw new Error('upstream_tool_error');
+  }
   try { return JSON.parse(text); } catch { return { text }; }
 }
 export class McpConnection {
@@ -110,9 +113,35 @@ export function createGateway({ secret, mcpUrl = 'http://127.0.0.1:7878/mcp', fe
   function exclusive(fn) {
     const work = serial.then(fn, fn); serial = work.catch(() => {}); return work;
   }
+  let shared = null, expires = 0, retryAt = 0;
+  function checkCooldown() {
+    if (Date.now() < retryAt) throw new Error('aula_rate_limited');
+  }
+  function noteLimit(error) {
+    if (error.message === 'aula_rate_limited' || error.message === 'mcp_http_429') {
+      if (Date.now() >= retryAt) retryAt = Date.now() + 60000;
+      return true;
+    }
+    return false;
+  }
   async function connection(fn) {
-    const mcp = new McpConnection(mcpUrl, fetcher);
-    try { await mcp.connect(); return await fn(mcp); } finally { await mcp.close(); }
+    checkCooldown();
+    if (shared && Date.now() >= expires) { await shared.close(); shared = null; }
+    try {
+      if (!shared) {
+        shared = new McpConnection(mcpUrl, fetcher);
+        await shared.connect();
+        expires = Date.now() + 600000;
+      }
+      return await fn(shared);
+    } catch (error) {
+      const limited = noteLimit(error);
+      if (!shared?.manifest || /^mcp_(http|rpc)_/.test(error.message) || error.name === 'TimeoutError') {
+        await shared?.close(); shared = null;
+      }
+      if (limited) throw new Error('aula_rate_limited');
+      throw error;
+    }
   }
   async function snapshot() {
     if (cache && Date.now() - Date.parse(cache.fetched_at) < ttl) return cache;
@@ -125,13 +154,15 @@ export function createGateway({ secret, mcpUrl = 'http://127.0.0.1:7878/mcp', fe
       for (const [key, tool, args] of snapshotPlan(manifest)) {
         if (!tool) { sections[key] = { status: 'unsupported', data: null }; continue; }
         try {
+          checkCooldown();
           const data = await mcp.call(tool, args);
           if (data?.error) throw new Error('source_error');
           if (tool === 'aula.posts.list') rememberPosts(data);
           sections[key] = { status: 'ok', fetched_at: new Date().toISOString(), data,
             coverage: key === 'calendar' ? '30 days' : key === 'messages' ? 'page 0; older pages on demand' :
               key === 'posts' ? 'latest 20; older posts on demand' : 'provider response' };
-        } catch {
+        } catch (error) {
+          noteLimit(error);
           sections[key] = { status: 'error', error: 'source_unavailable',
             fetched_at: previous?.sections?.[key]?.fetched_at || null,
             data: previous?.sections?.[key]?.data ?? null,
@@ -212,8 +243,14 @@ export function createGateway({ secret, mcpUrl = 'http://127.0.0.1:7878/mcp', fe
         return json(res, 200, await call(body.name, body.arguments || {}));
       }
       return json(res, 404, { error: 'not_found' });
-    } catch { return json(res, 502, { error: 'aula_upstream_unavailable' }); }
+    } catch (error) {
+      if (error.message === 'aula_rate_limited') {
+        res.setHeader('Retry-After', String(Math.max(1, Math.ceil((retryAt - Date.now()) / 1000))));
+        return json(res, 429, { error: 'aula_rate_limited' });
+      }
+      return json(res, 502, { error: 'aula_upstream_unavailable' }); }
   });
+  server.on('close', () => { void shared?.close(); });
   server.requestTimeout = 180000;
   return server;
 }
