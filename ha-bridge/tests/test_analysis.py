@@ -254,12 +254,48 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls("notify"))
         self.assertEqual(len(self.calls("openclaw")), 1)
 
+    async def test_model_auth_failure_waits_for_explicit_retry(self):
+        self.hass.services.response = "OpenClaw error: Chat error 401: sign in"
+        first = await self.manager.scan()
+        self.assertEqual(first["records"][0]["error"], "OpenClawAuthenticationError")
+        await self.manager.scan()
+        self.assertEqual(len(self.calls("openclaw")), 1)
+        self.hass.services.response = result()
+        recovered = await self.manager.test_source("post", 1, retry=True)
+        self.assertEqual(recovered["records"][0]["state"], "ok")
+
     async def test_source_error_is_visible(self):
         self.api.fail = True
         status = await self.manager.scan()
         self.assertEqual(status["error"], "RuntimeError")
         self.assertFalse(self.calls("notify"))
         self.assertTrue(self.calls("persistent_notification"))
+
+    async def test_failed_feed_does_not_block_other_feed_or_repeat_notice(self):
+        normal_call = self.api.call
+
+        async def broken_threads(name, args):
+            if name == "aula.messages.list_threads":
+                raise RuntimeError("private source content")
+            return await normal_call(name, args)
+
+        self.api.call = broken_threads
+        first = await self.manager.scan()
+        self.assertEqual(first["records"][0]["state"], "ok")
+        self.assertIsNone(first["last_scan"])
+        self.assertEqual(first["scan_errors"], {"aula.messages.list_threads · side 1": "RuntimeError"})
+        await self.manager.scan()
+        warnings = [c for c in self.calls("persistent_notification") if c[1] == "create"]
+        self.assertEqual(len(warnings), 1)
+        self.assertNotIn("private source content", warnings[0][2]["message"])
+
+        self.api.call = normal_call
+        recovered = await self.manager.scan()
+        self.assertTrue(recovered["last_scan"])
+        self.assertEqual(recovered["scan_errors"], {})
+        self.assertIsNone(recovered["error"])
+        self.assertEqual(self.calls("persistent_notification")[-1][1], "dismiss")
+        self.assertEqual(len(self.calls("openclaw")), 1)
 
     async def test_sensitive_thread_has_generic_push(self):
         self.hass.services.response = result(source_id="aula-thread-2", title="Privat detalje", notification="Privat indhold")

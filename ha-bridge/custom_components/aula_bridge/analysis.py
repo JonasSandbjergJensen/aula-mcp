@@ -32,6 +32,10 @@ class OpenClawUnavailable(Exception):
     """The OpenClaw request failed before a usable model response arrived."""
 
 
+class OpenClawAuthenticationError(Exception):
+    """OpenClaw rejected model access; retry after repairing authentication."""
+
+
 def now_iso():
     return datetime.now(UTC).isoformat()
 
@@ -393,53 +397,79 @@ class AulaAnalysis:
         if self.lock.locked():
             return {"status": "busy"}
         async with self.lock:
+            errors = {}
             try:
                 since = datetime.fromisoformat(self.data["since"])
                 routing = self.routing_config()
                 for kind in ("post", "thread"):
-                    for page in range(100):
-                        if kind == "post":
-                            data = await self.call("aula.posts.list", {"index": page * 20, "limit": 20})
-                            items = data.get("posts", [])
-                            more = data.get("moreMessagesExist", len(items) == 20)
-                        else:
-                            data = await self.call("aula.messages.list_threads", {"page": page})
-                            items = data.get("threads", [])
-                            more = data.get("hasMorePages", False)
-                        newer = False
-                        for item in items:
-                            if not self.data["enabled"] and not test:
-                                return self.status()
-                            if kind == "thread" and item.get("isThreadOrSubscriptionDeleted"):
-                                continue
-                            stamp = item.get("date") if kind == "post" else item.get("latestMessage", {}).get("sendDateTime")
-                            try:
-                                recent = datetime.fromisoformat(stamp).astimezone(UTC) >= since
-                            except (ValueError, TypeError):
-                                raise HomeAssistantError("Aula-kilden mangler en sikker dato")
-                            newer |= recent
-                            if not recent:
-                                continue
-                            children = match_children(kind, item, routing)
-                            if not children:
-                                continue
-                            await self.process(kind, item, test, children=children)
-                        if not more or not items or not newer:
-                            break
-                    else:
-                        raise HomeAssistantError("Aula-paginering kræver manuel kontrol")
-                self.data["last_scan"] = now_iso()
-                self.data.pop("error", None)
-                await self.save()
+                    try:
+                        await self.scan_feed(kind, since, routing, test, errors)
+                    except Exception as err:
+                        errors[kind] = type(err).__name__
+                if not self.data["enabled"] and not test:
+                    return self.status()
                 await self.sync_preparations()
                 await self.deliver_reviews()
                 await self.digest()
-                return self.status()
             except Exception as err:
-                self.data["error"] = type(err).__name__
-                await self.save()
-                await self.notice("Aula-analysen skal kontrolleres", "En kilde kunne ikke hentes. Åbn Aula for at kontrollere nye opslag og beskeder. Ingen manglende data er fortolket som 'intet nyt'.", "aula_analysis_error")
-                return self.status()
+                errors["analysis"] = type(err).__name__
+
+            if errors:
+                if errors != self.data.get("scan_errors"):
+                    details = ", ".join(f"{step} ({error})" for step, error in errors.items())
+                    await self.notice("Aula-analysen skal kontrolleres",
+                                      "Kontrollér kørslen: " + details, "aula_analysis_error")
+                self.data["error"] = next(iter(errors.values())).split(" ", 1)[0]
+                self.data["scan_errors"] = errors
+            else:
+                if self.data.get("error"):
+                    await self.hass.services.async_call("persistent_notification", "dismiss", {
+                        "notification_id": "aula_analysis_error"}, blocking=True)
+                self.data.pop("scan_errors", None)
+                self.data.pop("error", None)
+                self.data["last_scan"] = now_iso()
+            await self.save()
+            return self.status()
+
+    async def scan_feed(self, kind, since, routing, test, errors):
+        posts = kind == "post"
+        endpoint = "aula.posts.list" if posts else "aula.messages.list_threads"
+        for page in range(100):
+            args = {"index": page * 20, "limit": 20} if posts else {"page": page}
+            try:
+                data = await self.call(endpoint, args)
+                items = data["posts" if posts else "threads"]
+                if not isinstance(items, list):
+                    raise HomeAssistantError("Unexpected Aula list response")
+            except Exception as err:
+                reason = type(err).__name__
+                if str(err) in ("cannot_connect", "invalid_auth", "response_too_large"):
+                    reason += " " + str(err)
+                errors[f"{endpoint} · side {page + 1}"] = reason
+                return
+            more = data.get("moreMessagesExist", len(items) == 20) if posts else data.get("hasMorePages", False)
+            newer = False
+            for item in items:
+                if not self.data["enabled"] and not test:
+                    return
+                if kind == "thread" and item.get("isThreadOrSubscriptionDeleted"):
+                    continue
+                stamp = item.get("date") if kind == "post" else item.get("latestMessage", {}).get("sendDateTime")
+                try:
+                    recent = datetime.fromisoformat(stamp).astimezone(UTC) >= since
+                except (ValueError, TypeError):
+                    raise HomeAssistantError("Aula-kilden mangler en sikker dato")
+                newer |= recent
+                if not recent:
+                    continue
+                children = match_children(kind, item, routing)
+                if not children:
+                    continue
+                await self.process(kind, item, test, children=children)
+            if not more or not items or not newer:
+                break
+        else:
+            raise HomeAssistantError("Aula-paginering kræver manuel kontrol")
 
     async def source(self, kind, item):
         source = {"source_id": f"aula-{kind}-{item['id']}", "kind": kind,
@@ -512,6 +542,8 @@ class AulaAnalysis:
         finally:
             self.waiters.pop(session_id, None)
             future.cancel()
+        if isinstance(raw, str) and re.match(r"^OpenClaw error: Chat error 401(?=[:\s]|$)", raw):
+            raise OpenClawAuthenticationError
         if isinstance(raw, str) and TRANSIENT_REPLY.match(raw):
             raise OpenClawUnavailable
         return raw
@@ -629,6 +661,8 @@ class AulaAnalysis:
                 message = ("OpenClaw svarede ikke efter flere forsøg. Åbn Aula og læs beskeden."
                            if isinstance(err, OpenClawUnavailable) else
                            "En ny Aula-kilde kunne ikke analyseres sikkert. Åbn Aula og læs den.")
+                if isinstance(err, OpenClawAuthenticationError):
+                    message = "OpenClaw afviste login. Kontrollér modelkontoen og genprøv derefter Aula-kilden."
                 record["review_message"] = message
                 await self.save()
 
@@ -790,6 +824,7 @@ class AulaAnalysis:
         return {"enabled": self.data["enabled"], "since": self.data["since"],
                 "calendar_children": sorted(self.calendar_targets),
                 "last_scan": self.data["last_scan"], "error": self.data.get("error"),
+                "scan_errors": self.data.get("scan_errors", {}),
                 "children": [{k:c[k] for k in ("id", "child_name", "stage", "institution_names", "meal_plan")}
                              for c in child_contexts(self.data["config"])],
                 "records": [{"source_id": r["source_id"], "state": r["state"],
